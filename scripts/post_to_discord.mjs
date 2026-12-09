@@ -1,3 +1,6 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { chromium } from "playwright";
 import sharp from "sharp";
 import { saveScreenshotToRepo } from "./save_screenshot.mjs";
@@ -135,7 +138,108 @@ function shouldSkipScheduledRun() {
   return false;
 }
 
-async function ensureLoggedIn(page) {
+export function redact(text) {
+  let out = String(text ?? "");
+  for (const name of ["DISCORD_WEBHOOK_URL", "STOCKCHARTS_USERNAME", "STOCKCHARTS_PASSWORD"]) {
+    const secret = process.env[name];
+    if (secret) out = out.split(secret).join("[redacted]");
+  }
+  return out;
+}
+
+export function diagnosticsDir() {
+  return process.env.FAILURE_DIAGNOSTICS_DIR || "diagnostics";
+}
+
+export function isAutomatedAccessDenied(summary) {
+  const blob = `${summary?.title || ""}\n${summary?.snippet || ""}`.toLowerCase();
+  return summary?.status === 403 || (blob.includes("access denied") && blob.includes("automated access"));
+}
+
+export function formatPageSummary(summary) {
+  const status = summary?.status ?? "unknown";
+  const snippet = summary?.snippet || "(empty)";
+  return [
+    `url: ${summary?.url || "(unknown)"}`,
+    `title: ${summary?.title || "(empty)"}`,
+    `httpStatus: ${status}`,
+    `body: ${snippet}`,
+  ].join("\n");
+}
+
+export function loginFieldsError(summary) {
+  const why = isAutomatedAccessDenied(summary)
+    ? "StockCharts blocked this request as automated access."
+    : "The login form was not visible on the loaded page.";
+  return `Could not find StockCharts login fields.\n${why}\n${formatPageSummary(summary)}`;
+}
+
+export async function readPageSummary(page, status) {
+  const url = page.url();
+  const title = await page.title().catch(() => "");
+  const bodyText = await page.locator("body").innerText().catch(() => "");
+  const snippet = redact(String(bodyText).replace(/\s+/g, " ").trim()).slice(0, 500);
+  return { url, title: redact(title), status: status ?? null, snippet };
+}
+
+async function withTimeout(promise, ms) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function shutdownBrowser(browser) {
+  if (!browser) return;
+  await withTimeout(browser.close(), 5_000).catch(() => {});
+}
+
+export async function captureFailure(page, err) {
+  const dir = diagnosticsDir();
+  try {
+    await mkdir(dir, { recursive: true });
+    const lines = [redact(err?.stack || String(err))];
+    if (page && !lines[0].includes("\nurl: ")) {
+      try {
+        const summary = formatPageSummary(await readPageSummary(page, null));
+        lines.push(summary);
+        console.error(summary);
+      } catch (summaryErr) {
+        lines.push(`page summary failed: ${summaryErr?.message || summaryErr}`);
+      }
+    }
+    if (page) {
+      const shot = path.join(dir, "failure.png");
+      try {
+        await withTimeout(page.screenshot({ path: shot, fullPage: true, type: "png" }), 8_000);
+        lines.push(`screenshot: ${shot}`);
+        console.error(`Saved failure screenshot to ${shot}`);
+      } catch (shotErr) {
+        lines.push(`screenshot failed: ${shotErr?.message || shotErr}`);
+      }
+    }
+    await writeFile(path.join(dir, "failure.txt"), `${lines.join("\n")}\n`);
+  } catch (writeErr) {
+    console.error(`Could not write failure diagnostics: ${writeErr?.message || writeErr}`);
+  }
+}
+
+async function firstVisible(locators) {
+  for (const locator of locators) {
+    const loc = locator.first();
+    if (await loc.isVisible().catch(() => false)) return loc;
+  }
+  return null;
+}
+
+export async function ensureLoggedIn(page, loginUrl = LOGIN_URL) {
   const username = optionalEnv("STOCKCHARTS_USERNAME");
   const password = optionalEnv("STOCKCHARTS_PASSWORD");
   if (!username || !password) return;
@@ -147,10 +251,16 @@ async function ensureLoggedIn(page) {
     .catch(() => false);
   if (alreadyLoggedIn) return;
 
-  await page.goto(LOGIN_URL, { waitUntil: "domcontentloaded" });
-  await page.waitForLoadState("networkidle").catch(() => {});
+  const response = await page.goto(loginUrl, { waitUntil: "domcontentloaded" });
+  const status = response ? response.status() : null;
+  let summary = await readPageSummary(page, status);
+  if (isAutomatedAccessDenied(summary)) {
+    throw new Error(loginFieldsError(summary));
+  }
 
   const userFieldCandidates = [
+    page.locator("#form_UserID"),
+    page.locator('input[name="form_UserID"]'),
     page.getByLabel(/user(name)?|email/i),
     page.locator('input[name="username"]'),
     page.locator('input[name="email"]'),
@@ -159,23 +269,27 @@ async function ensureLoggedIn(page) {
   ];
 
   const passFieldCandidates = [
+    page.locator("#form_UserPassword"),
+    page.locator('input[name="form_UserPassword"]'),
     page.getByLabel(/pass(word)?/i),
     page.locator('input[name="password"]'),
     page.locator('input[type="password"]'),
   ];
 
-  async function firstVisible(cands) {
-    for (const c of cands) {
-      const loc = c.first();
-      const ok = await loc.isVisible().catch(() => false);
-      if (ok) return loc;
-    }
-    return null;
+  let userField = await firstVisible(userFieldCandidates);
+  let passField = await firstVisible(passFieldCandidates);
+  if (!userField || !passField) {
+    await page
+      .locator("#form_UserID, #form_UserPassword")
+      .first()
+      .waitFor({ state: "visible", timeout: 3_000 })
+      .catch(() => {});
+    summary = await readPageSummary(page, status);
+    if (isAutomatedAccessDenied(summary)) throw new Error(loginFieldsError(summary));
+    userField = await firstVisible(userFieldCandidates);
+    passField = await firstVisible(passFieldCandidates);
   }
-
-  const userField = await firstVisible(userFieldCandidates);
-  const passField = await firstVisible(passFieldCandidates);
-  if (!userField || !passField) throw new Error("Could not find StockCharts login fields.");
+  if (!userField || !passField) throw new Error(loginFieldsError(summary));
 
   await userField.fill(username);
   await passField.fill(password);
@@ -283,66 +397,84 @@ async function main() {
     args: ["--no-sandbox"],
   });
 
-  const context = await browser.newContext({
-    viewport: { width: 1440, height: 1200 },
-    deviceScaleFactor: 2,
-    userAgent:
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome Safari",
-  });
+  let page;
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 1200 },
+      deviceScaleFactor: 2,
+      userAgent:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome Safari",
+    });
 
-  const page = await context.newPage();
-  page.setDefaultTimeout(30_000);
+    page = await context.newPage();
+    page.setDefaultTimeout(30_000);
 
-  await ensureLoggedIn(page);
+    await ensureLoggedIn(page);
 
-  await page.goto(MARKET_SUMMARY_URL, { waitUntil: "domcontentloaded" });
-  await page.waitForLoadState("networkidle").catch(() => {});
+    await page.goto(MARKET_SUMMARY_URL, { waitUntil: "domcontentloaded" });
+    await page.waitForLoadState("networkidle").catch(() => {});
 
-  await warmUpDashboard(page);
+    await warmUpDashboard(page);
 
-  // 1) Market Factors
-  const marketFactorsPng = await screenshotPanel(page, MARKET_FACTORS_PANEL);
+    // 1) Market Factors
+    const marketFactorsPng = await screenshotPanel(page, MARKET_FACTORS_PANEL);
 
-  // 2) Breadth – ADVANCING / DECLINING (default tab)
-  const breadthAdvDecPng = await screenshotPanel(page, BREADTH_PANEL);
+    // 2) Breadth – ADVANCING / DECLINING (default tab)
+    const breadthAdvDecPng = await screenshotPanel(page, BREADTH_PANEL);
 
-  // 3) Breadth – SECTOR ADV / DEC
-  const sectorTab = page.locator(SECTOR_TAB).first();
-  if ((await sectorTab.count().catch(() => 0)) === 0) {
-    throw new Error('Could not find "SECTOR ADV / DEC" tab.');
-  }
-  await sectorTab.click();
-  await page.waitForTimeout(600);
-  const breadthSectorPng = await screenshotPanel(page, BREADTH_PANEL);
+    // 3) Breadth – SECTOR ADV / DEC
+    const sectorTab = page.locator(SECTOR_TAB).first();
+    if ((await sectorTab.count().catch(() => 0)) === 0) {
+      throw new Error('Could not find "SECTOR ADV / DEC" tab.');
+    }
+    await sectorTab.click();
+    await page.waitForTimeout(600);
+    const breadthSectorPng = await screenshotPanel(page, BREADTH_PANEL);
 
-  if (!marketFactorsPng || !breadthAdvDecPng || !breadthSectorPng) {
-    const png = await page.screenshot({ fullPage: true, type: "png" });
-    const stamp = nowStampHk();
+    if (!marketFactorsPng || !breadthAdvDecPng || !breadthSectorPng) {
+      const png = await page.screenshot({ fullPage: true, type: "png" });
+      const stamp = nowStampHk();
+      await postDiscordWebhook({
+        webhookUrl,
+        content: `StockCharts market summary (${stamp} HK) — couldn't capture all panels. Sending full page.`,
+        filename: "stockcharts-marketsummary.png",
+        fileBytes: png,
+      });
+      await saveScreenshotToRepoSafe(png);
+      return;
+    }
+
+    const combined = await stitchHorizontal([marketFactorsPng, breadthAdvDecPng, breadthSectorPng]);
+
     await postDiscordWebhook({
       webhookUrl,
-      content: `StockCharts market summary (${stamp} HK) — couldn't capture all panels. Sending full page.`,
-      filename: "stockcharts-marketsummary.png",
-      fileBytes: png,
+      content: "",
+      filename: "market-summary-combined.png",
+      fileBytes: combined,
     });
-    await saveScreenshotToRepoSafe(png);
-    return;
+
+    await saveScreenshotToRepoSafe(combined);
+  } catch (err) {
+    await captureFailure(page, err);
+    throw err;
+  } finally {
+    await shutdownBrowser(browser);
   }
-
-  const combined = await stitchHorizontal([marketFactorsPng, breadthAdvDecPng, breadthSectorPng]);
-
-  await postDiscordWebhook({
-    webhookUrl,
-    content: "",
-    filename: "market-summary-combined.png",
-    fileBytes: combined,
-  });
-
-  await saveScreenshotToRepoSafe(combined);
-
-  await browser.close();
 }
 
-main().catch((err) => {
-  console.error(err?.stack || String(err));
-  process.exitCode = 1;
-});
+function isDirectRun() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  return import.meta.url === pathToFileURL(path.resolve(entry)).href;
+}
+
+if (isDirectRun()) {
+  main()
+    .then(() => {
+      process.exit(0);
+    })
+    .catch((err) => {
+      console.error(redact(err?.stack || String(err)));
+      process.exit(1);
+    });
+}

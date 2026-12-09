@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   post:
@@ -36,34 +37,17 @@ jobs:
           STOCKCHARTS_PASSWORD: ${{ secrets.STOCKCHARTS_PASSWORD }}
         run: npm run post
 
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stockcharts-failure
+          path: diagnostics/
+          if-no-files-found: ignore
+          retention-days: 14
+
       # Discord already succeeded if a PNG exists; never fail the job if git write-back fails.
+      # The job container's default shell is dash (`sh -e`), which rejects `set -o pipefail`.
       - name: Commit screenshot to repo
         if: success() || failure()
-        run: |
-          set -euo pipefail
-          trap 'echo "::warning::Failed to save screenshot to git (Discord post is unchanged)"; exit 0' ERR
-
-          if [ ! -d screenshots ]; then
-            echo "No screenshot PNG to commit"
-            exit 0
-          fi
-
-          shopt -s nullglob
-          pngs=(screenshots/*.png)
-          if [ ${#pngs[@]} -eq 0 ]; then
-            echo "No screenshot PNG to commit"
-            exit 0
-          fi
-
-          git config --global --add safe.directory "${GITHUB_WORKSPACE:-$(pwd)}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- "${pngs[@]}"
-
-          if git diff --cached --quiet; then
-            echo "Screenshot files unchanged"
-            exit 0
-          fi
-
-          git commit -m "Save StockCharts screenshot $(TZ=Asia/Hong_Kong date +%F)"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+        run: sh ./scripts/commit_screenshot.sh

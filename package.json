@@ -6,6 +6,7 @@
   "description": "Daily screenshot of StockCharts Advancers & Decliners sent to Discord via webhook.",
   "scripts": {
     "post": "node ./scripts/post_to_discord.mjs",
+    "test": "node --test --test-concurrency=1 scripts/post_to_discord.test.mjs",
     "install-browsers": "playwright install --with-deps chromium"
   },
   "dependencies": {
